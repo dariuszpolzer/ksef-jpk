@@ -114,6 +114,54 @@ def test_parser_accepts_fa3_sales_fixture(tmp_path):
     assert faktura.meta["walidacja_wejscia"]["ok"] is True
 
 
+def test_parser_accepts_fa3_advance_invoice_without_fa_wiersz(tmp_path):
+    xml = """<?xml version="1.0" encoding="UTF-8"?>
+<Faktura xmlns="http://crd.gov.pl/wzor/2025/06/25/13775/">
+  <Podmiot1>
+    <DaneIdentyfikacyjne>
+      <NIP>6791444505</NIP>
+      <Nazwa>Seller</Nazwa>
+    </DaneIdentyfikacyjne>
+  </Podmiot1>
+  <Podmiot2>
+    <DaneIdentyfikacyjne>
+      <NIP>5862201785</NIP>
+      <Nazwa>Buyer</Nazwa>
+    </DaneIdentyfikacyjne>
+  </Podmiot2>
+  <Fa>
+    <P_1>2026-06-10</P_1>
+    <P_2>FZ/1/06/2026</P_2>
+    <P_6>2026-06-10</P_6>
+    <P_13_1>2700</P_13_1>
+    <P_14_1>621</P_14_1>
+    <P_15>3321</P_15>
+    <RodzajFaktury>ZAL</RodzajFaktury>
+    <Zamowienie>
+      <WartoscZamowienia>6642</WartoscZamowienia>
+      <ZamowienieWiersz>
+        <NrWierszaZam>1</NrWierszaZam>
+        <P_7Z>Wykonanie usługi</P_7Z>
+        <P_12Z>23</P_12Z>
+      </ZamowienieWiersz>
+    </Zamowienie>
+  </Fa>
+</Faktura>
+"""
+    xml_file = tmp_path / "advance.xml"
+    xml_file.write_text(xml, encoding="utf-8")
+
+    faktura = KSeFParser("6791444505").parse(str(xml_file))
+
+    assert faktura.meta["rodzaj_faktury"] == "ZAL"
+    assert faktura.meta["walidacja_wejscia"]["ok"] is True
+    assert faktura.meta["kontrola_sum"]["all_ok"] is True
+    assert len(faktura.pozycje) == 1
+    assert faktura.pozycje[0].netto == 2700.0
+    assert faktura.pozycje[0].vat == 621.0
+    assert faktura.pozycje[0].stawka == 23.0
+
+
 def test_parser_accepts_fa3_purchase_fixture(tmp_path):
     xml_file = tmp_path / "fa3_purchase.xml"
     xml_file.write_text(make_fa3_xml(seller_nip="5270005984", buyer_nip="6791444505"), encoding="utf-8")
@@ -343,6 +391,52 @@ def test_parser_handles_oo_procedure(tmp_path):
     assert p.vat == 0.0
     assert p.stawka is None
     assert "OO" in (p.procedury or [])
+
+
+def test_parser_calculates_net_from_gross_only_line(tmp_path):
+    xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <Faktura xmlns="http://crd.gov.pl/wzor/2025/06/25/13775/">
+      <Podmiot1>
+        <DaneIdentyfikacyjne>
+          <NIP>8161468698</NIP>
+          <Nazwa>Hotel</Nazwa>
+        </DaneIdentyfikacyjne>
+      </Podmiot1>
+
+      <Podmiot2>
+        <DaneIdentyfikacyjne>
+          <NIP>6791444505</NIP>
+          <Nazwa>Buyer</Nazwa>
+        </DaneIdentyfikacyjne>
+      </Podmiot2>
+
+      <Fa>
+        <P_1>2026-06-11</P_1>
+        <P_2>484/06/2026/MH</P_2>
+        <P_6>2026-06-11</P_6>
+        <P_13_2>342.59</P_13_2>
+        <P_14_2>27.41</P_14_2>
+        <P_15>370.00</P_15>
+
+        <FaWiersz>
+          <P_7>Usługa hotelowa 8</P_7>
+          <P_11A>370.00</P_11A>
+          <P_12>8</P_12>
+        </FaWiersz>
+      </Fa>
+    </Faktura>
+    """
+
+    xml_file = tmp_path / "hotel.xml"
+    xml_file.write_text(xml, encoding="utf-8")
+
+    faktura = KSeFParser("6791444505").parse(str(xml_file))
+
+    assert faktura.meta["kontrola_sum"]["all_ok"] is True
+    assert len(faktura.pozycje) == 1
+    assert faktura.pozycje[0].netto == 342.59
+    assert faktura.pozycje[0].vat == 27.41
+    assert faktura.pozycje[0].stawka == 8.0
 
 
 def test_parser_detects_wdt(tmp_path):

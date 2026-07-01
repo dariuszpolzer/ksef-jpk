@@ -34,6 +34,7 @@ def extract_ksef_number_from_filename(filename: str) -> str:
     albo zawiera go w środku.
     """
     base = normalize_ksef_number(os.path.splitext(os.path.basename(filename))[0])
+    base = re.sub(r"\s+\(\d+\)$", "", base)
 
     if is_valid_ksef_number(base):
         return base

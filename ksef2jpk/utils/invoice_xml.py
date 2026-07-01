@@ -19,6 +19,13 @@ def _has_descendant(root, name: str) -> bool:
     return any(_local_name(element.tag) == name for element in root.iter())
 
 
+def _descendant_text(root, name: str) -> str:
+    for element in root.iter():
+        if _local_name(element.tag) == name and element.text:
+            return element.text.strip()
+    return ""
+
+
 def classify_ksef_invoice_xml(path: str | Path) -> dict:
     path = Path(path)
 
@@ -36,8 +43,17 @@ def classify_ksef_invoice_xml(path: str | Path) -> dict:
         "namespace": namespace,
     }
 
-    required = ("Fa", "Podmiot1", "Podmiot2", "FaWiersz")
+    required = ("Fa", "Podmiot1", "Podmiot2")
     missing = [name for name in required if not _has_descendant(root, name)]
+    has_invoice_lines = _has_descendant(root, "FaWiersz")
+    has_advance_order_lines = _descendant_text(root, "RodzajFaktury").upper() == "ZAL" and _has_descendant(
+        root,
+        "ZamowienieWiersz",
+    )
+
+    if not has_invoice_lines and not has_advance_order_lines:
+        missing.append("FaWiersz")
+
     if missing:
         return {
             "ok": False,

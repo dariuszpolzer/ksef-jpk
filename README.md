@@ -179,6 +179,16 @@ NrKSeF wykorzystywany jest również do:
 - identyfikowalności,
 - raportowania jakości.
 
+Parser FA(3) obsługuje również praktyczne warianty spotykane w pobranych
+plikach KSeF:
+
+- faktury zaliczkowe `ZAL` bez sekcji `FaWiersz`, z pozycjami zamówienia w
+  `Zamowienie/ZamowienieWiersz`;
+- pozycje z kwotami brutto w `P_11A` lub `P_9B`, gdy XML nie zawiera kwot
+  netto w `P_11` lub `P_9A`;
+- nazwy plików z dopiskiem Windows, np. `(...).xml`, przy awaryjnym odczycie
+  NrKSeF z nazwy pliku.
+
 ---
 
 # GTU

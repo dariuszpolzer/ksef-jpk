@@ -397,19 +397,17 @@ class KSeFParser:
                 continue
 
             nazwa = self._find_text_first(w, ["fa:P_7"], ns)
-            netto_txt = self._find_text_first(
-                w,
-                ["fa:P_11", "fa:P_11A", "fa:P_9A", "fa:P_9B"],
-                ns,
-            )
-            netto_dec = self._decimal_or_none(netto_txt) or Decimal("0.00")
-
-            vat_txt = self._find_text_first(w, ["fa:P_11Vat"], ns)
-            vat_from_xml = self._decimal_or_none(vat_txt)
-
             stawka_txt = self._find_text_first(w, ["fa:P_12"], ns)
             stawka_norm = self._normalize_stawka(stawka_txt)
             stawka_dec = self._decimal_or_none(stawka_txt)
+
+            netto_txt = self._find_text_first(w, ["fa:P_11", "fa:P_9A"], ns)
+            brutto_txt = self._find_text_first(w, ["fa:P_11A", "fa:P_9B"], ns)
+            netto_dec = self._decimal_or_none(netto_txt)
+            brutto_dec = self._decimal_or_none(brutto_txt)
+
+            vat_txt = self._find_text_first(w, ["fa:P_11Vat"], ns)
+            vat_from_xml = self._decimal_or_none(vat_txt)
 
             procedury = list(meta.get("procedury", []))
 
@@ -418,14 +416,27 @@ class KSeFParser:
             if stawka_dec is not None:
                 stawka = float(stawka_dec)
 
-                if vat_from_xml is not None:
+                if netto_dec is None and brutto_dec is not None:
+                    if vat_from_xml is not None:
+                        vat_dec = vat_from_xml
+                    else:
+                        vat_dec = (brutto_dec * stawka_dec / (Decimal("100") + stawka_dec)).quantize(
+                            Decimal("0.01"),
+                            rounding=ROUND_HALF_UP,
+                        )
+                    netto_dec = brutto_dec - vat_dec
+                elif netto_dec is None:
+                    netto_dec = Decimal("0.00")
+
+                if vat_from_xml is not None and netto_txt:
                     vat_dec = vat_from_xml
-                else:
+                elif netto_txt:
                     vat_dec = (netto_dec * stawka_dec / Decimal("100")).quantize(
                         Decimal("0.01"),
                         rounding=ROUND_HALF_UP,
                     )
             else:
+                netto_dec = netto_dec or Decimal("0.00")
                 stawka = None
                 vat_dec = vat_from_xml if vat_from_xml is not None else Decimal("0.00")
 
@@ -453,6 +464,48 @@ class KSeFParser:
             pozycje.append(
                 Pozycja(
                     nazwa=nazwa,
+                    netto=float(netto_dec),
+                    vat=float(vat_dec),
+                    typ=typ,
+                    kontrahent=kontr,
+                    stawka=stawka,
+                    gtu=gtu,
+                    procedury=procedury or None,
+                )
+            )
+
+        if not pozycje and rodzaj_faktury.upper() == "ZAL":
+            zamowienie_wiersz = root.find(".//fa:Zamowienie/fa:ZamowienieWiersz", ns)
+            nazwa = ""
+            stawka_txt = ""
+
+            if zamowienie_wiersz is not None:
+                nazwa = self._find_text_first(zamowienie_wiersz, ["fa:P_7Z"], ns)
+                stawka_txt = self._find_text_first(zamowienie_wiersz, ["fa:P_12Z"], ns)
+
+            netto_dec = self._decimal_or_none(meta["suma_netto_naglowek"]) or Decimal("0.00")
+            vat_dec = self._decimal_or_none(meta["suma_vat_naglowek"]) or Decimal("0.00")
+            stawka_norm = self._normalize_stawka(stawka_txt)
+            stawka_dec = self._decimal_or_none(stawka_txt)
+            procedury = list(meta.get("procedury", []))
+
+            if stawka_dec is not None:
+                stawka = float(stawka_dec)
+            else:
+                stawka = None
+
+                if stawka_norm in {"ZW", "NP"}:
+                    procedury.append(stawka_norm)
+
+                if stawka_norm == "OO":
+                    procedury.append("OO")
+                    vat_dec = Decimal("0.00")
+
+            gtu = self.gtu_classifier.classify(nazwa)
+
+            pozycje.append(
+                Pozycja(
+                    nazwa=nazwa or "Zaliczka",
                     netto=float(netto_dec),
                     vat=float(vat_dec),
                     typ=typ,
