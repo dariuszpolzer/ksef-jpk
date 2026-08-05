@@ -14,6 +14,10 @@ class JPKFlags:
     ee: bool = False
     oo: bool = False
     gtu: str | None = None
+    gtu_source: str = ""
+    mpp_source: str = ""
+    procedure_sources: dict[str, str] | None = None
+    notes: list[str] | None = None
 
 
 class JPKFlagsClassifier:
@@ -115,17 +119,16 @@ class JPKFlagsClassifier:
         flags = JPKFlags()
 
         text_blob = self._build_text_blob(faktura)
-        total_brutto = self._total_brutto(faktura)
         kontrahent_nip = self._get_counterparty_nip(faktura)
         is_foreign = self._is_probably_foreign_counterparty(kontrahent_nip)
 
         # GTU
-        flags.gtu = self._detect_gtu(text_blob)
+        flags.gtu, flags.gtu_source, gtu_notes = self._detect_gtu(text_blob)
+        flags.notes = gtu_notes
 
-        # MPP:
-        # Ostrożnie: z samej faktury nie da się tego rozstrzygnąć idealnie.
-        # Tu: sygnał z tekstu albo wysoka kwota brutto jako kandydat.
-        flags.mpp = self._detect_mpp(text_blob, total_brutto)
+        # MPP: tylko jawna adnotacja/oznaczenie. Sama kwota faktury nie
+        # przesądza obowiązkowego mechanizmu podzielonej płatności.
+        flags.mpp, flags.mpp_source = self._detect_mpp(faktura, text_blob)
 
         # WDT / eksport
         flags.wdt = self._detect_wdt(text_blob, is_foreign)
@@ -142,6 +145,7 @@ class JPKFlagsClassifier:
 
         # OO
         flags.oo = self._detect_oo(faktura, text_blob)
+        flags.procedure_sources = self._build_procedure_sources(flags)
 
         return flags
 
@@ -172,6 +176,7 @@ class JPKFlagsClassifier:
         faktura.meta["procedury"] = procedury
         faktura.meta["flags_debug"] = {
             "mpp": flags.mpp,
+            "mpp_source": flags.mpp_source,
             "wdt": flags.wdt,
             "eksport": flags.eksport,
             "tp": flags.tp,
@@ -179,6 +184,9 @@ class JPKFlagsClassifier:
             "ee": flags.ee,
             "oo": flags.oo,
             "gtu": flags.gtu,
+            "gtu_source": flags.gtu_source,
+            "procedure_sources": flags.procedure_sources or {},
+            "notes": flags.notes or [],
         }
 
         return faktura
@@ -206,7 +214,7 @@ class JPKFlagsClassifier:
     def _contains_any(self, text: str, keywords: Iterable[str]) -> bool:
         return any(kw.lower() in text for kw in keywords)
 
-    def _detect_gtu(self, text_blob: str) -> str | None:
+    def _detect_gtu(self, text_blob: str) -> tuple[str | None, str, list[str]]:
         matches: list[str] = []
 
         for gtu_code, keywords in self.GTU_KEYWORDS.items():
@@ -214,15 +222,13 @@ class JPKFlagsClassifier:
                 matches.append(gtu_code)
 
         if len(matches) == 1:
-            return matches[0]
+            return matches[0], "opis", []
 
         # Jeśli pasuje wiele, na razie nie zgadujemy.
-        return None
+        if len(matches) > 1:
+            return None, "", [f"Niejednoznaczne GTU z opisu: {','.join(matches)}"]
 
-    def _total_brutto(self, faktura) -> float:
-        netto = sum((p.netto or 0) for p in (faktura.pozycje or []))
-        vat = sum((p.vat or 0) for p in (faktura.pozycje or []))
-        return round(netto + vat, 2)
+        return None, "", []
 
     def _get_counterparty_nip(self, faktura) -> str:
         typ = faktura.meta.get("typ")
@@ -241,18 +247,34 @@ class JPKFlagsClassifier:
         nip_clean = "".join(ch for ch in nip if ch.isalnum())
         return not (nip_clean.isdigit() and len(nip_clean) == 10)
 
-    def _detect_mpp(self, text_blob: str, total_brutto: float) -> bool:
-        # Sygnał z opisu
+    def _detect_mpp(self, faktura, text_blob: str) -> tuple[bool, str]:
+        if bool(faktura.meta.get("mpp")):
+            return True, "xml_adnotacja"
+
         if self._contains_any(text_blob, self.MPP_KEYWORDS):
-            return True
+            return True, "opis"
 
-        # Bardzo ostrożny kandydat:
-        # sama kwota > 15000 nie przesądza obowiązkowego MPP,
-        # ale może być przydatna jako startowa reguła robocza.
-        if total_brutto > 15000:
-            return True
+        return False, ""
 
-        return False
+    def _build_procedure_sources(self, flags: JPKFlags) -> dict[str, str]:
+        sources = {}
+
+        if flags.mpp:
+            sources["MPP"] = flags.mpp_source or "klasyfikator"
+        if flags.wdt:
+            sources["WDT"] = "opis"
+        if flags.eksport:
+            sources["EXP"] = "opis"
+        if flags.tp:
+            sources["TP"] = "klasyfikator"
+        if flags.sw:
+            sources["SW"] = "opis"
+        if flags.ee:
+            sources["EE"] = "opis"
+        if flags.oo:
+            sources["OO"] = "opis"
+
+        return sources
 
     def _detect_wdt(self, text_blob: str, is_foreign: bool) -> bool:
         if self._contains_any(text_blob, self.WDT_KEYWORDS):

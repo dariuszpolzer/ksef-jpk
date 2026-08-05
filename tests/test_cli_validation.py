@@ -122,3 +122,39 @@ def test_cli_legacy_build_without_command_is_supported(tmp_path):
 
     assert result.returncode == 2
     assert "Brak wejściowych faktur XML" in result.stdout
+
+
+def test_cli_build_generates_jpk_for_valid_input_source(tmp_path):
+    repo_root = Path(__file__).resolve().parents[1]
+    input_dir = tmp_path / "input"
+    input_dir.mkdir()
+    shutil.copyfile(
+        repo_root / "test_data" / "6791444505-20260401-755BEE800001-B8.xml",
+        input_dir / "invoice.xml",
+    )
+    config_path = write_config(tmp_path, input_dir)
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "ksef2jpk.main",
+            "build",
+            "--year",
+            "2026",
+            "--month",
+            "4",
+            "--config",
+            str(config_path),
+        ],
+        cwd=repo_root,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        capture_output=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "JPK jest poprawny zgodnie z XSD MF" in result.stdout
+    assert list((tmp_path / "xml").glob("*.xml"))

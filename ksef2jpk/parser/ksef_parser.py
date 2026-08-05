@@ -113,6 +113,9 @@ class KSeFParser:
 
         return -abs(netto_dec), -abs(vat_dec)
 
+    def _is_settlement_invoice(self, meta: dict) -> bool:
+        return str(meta.get("rodzaj_faktury") or "").strip().upper() == "ROZ"
+
     def _is_valid_nip(self, nip: str) -> bool:
         nip = "".join(ch for ch in str(nip or "") if ch.isdigit())
 
@@ -196,21 +199,29 @@ class KSeFParser:
         netto_poz = sum((Decimal(str(p.netto)) for p in pozycje), Decimal("0.00"))
         vat_poz = sum((Decimal(str(p.vat)) for p in pozycje), Decimal("0.00"))
         brutto_poz = netto_poz + vat_poz
+        netto_poz_xml = self._decimal_or_none(meta.get("suma_netto_pozycje_xml")) or netto_poz
+        vat_poz_xml = self._decimal_or_none(meta.get("suma_vat_pozycje_xml")) or vat_poz
+        brutto_poz_xml = netto_poz_xml + vat_poz_xml
 
         netto_nag = self._decimal_or_none(meta.get("suma_netto_naglowek")) or Decimal("0.00")
         vat_nag = self._decimal_or_none(meta.get("suma_vat_naglowek")) or Decimal("0.00")
         brutto_nag = self._decimal_or_none(meta.get("suma_brutto_naglowek")) or Decimal("0.00")
 
         is_korekta = bool(meta.get("is_korekta"))
+        is_rozliczeniowa = self._is_settlement_invoice(meta)
 
         result = {
-            "pozycje_netto": float(netto_poz),
-            "pozycje_vat": float(vat_poz),
-            "pozycje_brutto": float(brutto_poz),
+            "pozycje_netto": float(netto_poz_xml),
+            "pozycje_vat": float(vat_poz_xml),
+            "pozycje_brutto": float(brutto_poz_xml),
+            "jpk_netto": float(netto_poz),
+            "jpk_vat": float(vat_poz),
+            "jpk_brutto": float(brutto_poz),
             "naglowek_netto": float(netto_nag),
             "naglowek_vat": float(vat_nag),
             "naglowek_brutto": float(brutto_nag),
             "is_korekta": is_korekta,
+            "is_rozliczeniowa": is_rozliczeniowa,
         }
 
         if is_korekta:
@@ -226,6 +237,22 @@ class KSeFParser:
                     "brutto_ok": True,
                     "all_ok": True,
                     "mode": "kor_skip_header_compare",
+                }
+            )
+            return result
+
+        if is_rozliczeniowa:
+            # Dla faktury rozliczeniowej FaWiersz może opisywać pełną wartość
+            # zamówienia, a nagłówek pokazuje tylko saldo po fakturach
+            # zaliczkowych. Do JPK trafia saldo z nagłówka, więc porównanie
+            # pozycji z nagłówkiem byłoby fałszywym alarmem.
+            result.update(
+                {
+                    "netto_ok": True,
+                    "vat_ok": True,
+                    "brutto_ok": True,
+                    "all_ok": True,
+                    "mode": "roz_use_header_totals",
                 }
             )
             return result
@@ -474,6 +501,46 @@ class KSeFParser:
                 )
             )
 
+        if pozycje and self._is_settlement_invoice(meta):
+            naglowek_netto = self._decimal_or_none(meta["suma_netto_naglowek"]) or Decimal("0.00")
+            naglowek_vat = self._decimal_or_none(meta["suma_vat_naglowek"]) or Decimal("0.00")
+            pozycje_netto = sum((Decimal(str(p.netto or 0)) for p in pozycje), Decimal("0.00"))
+            pozycje_vat = sum((Decimal(str(p.vat or 0)) for p in pozycje), Decimal("0.00"))
+            meta["suma_netto_pozycje_xml"] = str(pozycje_netto)
+            meta["suma_vat_pozycje_xml"] = str(pozycje_vat)
+
+            if pozycje_netto:
+                netto_ratio = naglowek_netto / pozycje_netto
+            else:
+                netto_ratio = Decimal("0.00")
+
+            if pozycje_vat:
+                vat_ratio = naglowek_vat / pozycje_vat
+            else:
+                vat_ratio = Decimal("0.00")
+
+            remaining_netto = naglowek_netto
+            remaining_vat = naglowek_vat
+
+            for index, pozycja in enumerate(pozycje):
+                if index == len(pozycje) - 1:
+                    netto_dec = remaining_netto
+                    vat_dec = remaining_vat
+                else:
+                    netto_dec = (Decimal(str(pozycja.netto or 0)) * netto_ratio).quantize(
+                        Decimal("0.01"),
+                        rounding=ROUND_HALF_UP,
+                    )
+                    vat_dec = (Decimal(str(pozycja.vat or 0)) * vat_ratio).quantize(
+                        Decimal("0.01"),
+                        rounding=ROUND_HALF_UP,
+                    )
+                    remaining_netto -= netto_dec
+                    remaining_vat -= vat_dec
+
+                pozycja.netto = float(netto_dec)
+                pozycja.vat = float(vat_dec)
+
         if not pozycje and rodzaj_faktury.upper() == "ZAL":
             zamowienie_wiersz = root.find(".//fa:Zamowienie/fa:ZamowienieWiersz", ns)
             nazwa = ""
@@ -517,6 +584,9 @@ class KSeFParser:
             )
 
         meta["liczba_pozycji"] = len(pozycje)
+        if "suma_netto_pozycje_xml" not in meta:
+            meta["suma_netto_pozycje_xml"] = str(sum((Decimal(str(p.netto or 0)) for p in pozycje), Decimal("0.00")))
+            meta["suma_vat_pozycje_xml"] = str(sum((Decimal(str(p.vat or 0)) for p in pozycje), Decimal("0.00")))
         meta["netto_razem"] = round(sum((p.netto or 0) for p in pozycje), 2)
         meta["vat_razem"] = round(sum((p.vat or 0) for p in pozycje), 2)
         meta["stawki"] = sorted({p.stawka for p in pozycje if p.stawka is not None})

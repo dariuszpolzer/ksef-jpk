@@ -1,0 +1,15 @@
+invoices:
+  "511701450726":
+    gtu: null
+    procedures: []
+    note: "T-Mobile abonament, bez GTU"
+
+  "PE011/2026":
+    gtu: "GTU_12"
+    procedures: []
+    note: "Doradztwo projektowe, bez MPP"
+
+contractors:
+  "9512120077":
+    gtu: "GTU_12"
+    note: "Telekomunikacja"

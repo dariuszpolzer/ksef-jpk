@@ -162,6 +162,61 @@ def test_parser_accepts_fa3_advance_invoice_without_fa_wiersz(tmp_path):
     assert faktura.pozycje[0].stawka == 23.0
 
 
+def test_parser_uses_header_totals_for_settlement_invoice(tmp_path):
+    xml = """<?xml version="1.0" encoding="UTF-8"?>
+<Faktura xmlns="http://crd.gov.pl/wzor/2025/06/25/13775/">
+  <Podmiot1>
+    <DaneIdentyfikacyjne>
+      <NIP>6791444505</NIP>
+      <Nazwa>Seller</Nazwa>
+    </DaneIdentyfikacyjne>
+  </Podmiot1>
+  <Podmiot2>
+    <DaneIdentyfikacyjne>
+      <NIP>5862201785</NIP>
+      <Nazwa>Buyer</Nazwa>
+    </DaneIdentyfikacyjne>
+  </Podmiot2>
+  <Fa>
+    <P_1>2026-07-01</P_1>
+    <P_2>FR/1/07/2026</P_2>
+    <P_6>2026-07-01</P_6>
+    <P_13_1>2700</P_13_1>
+    <P_14_1>621</P_14_1>
+    <P_15>3321</P_15>
+    <RodzajFaktury>ROZ</RodzajFaktury>
+    <FakturaZaliczkowa>
+      <NrKSeFFaZaliczkowej>6791444505-20260610-921A5F800000-56</NrKSeFFaZaliczkowej>
+    </FakturaZaliczkowa>
+    <FaWiersz>
+      <NrWierszaFa>1</NrWierszaFa>
+      <P_7>Wykonanie usługi</P_7>
+      <P_11>5400</P_11>
+      <P_12>23</P_12>
+    </FaWiersz>
+  </Fa>
+</Faktura>
+"""
+    xml_file = tmp_path / "settlement.xml"
+    xml_file.write_text(xml, encoding="utf-8")
+
+    faktura = KSeFParser("6791444505").parse(str(xml_file))
+
+    assert faktura.meta["rodzaj_faktury"] == "ROZ"
+    assert faktura.meta["kontrola_sum"]["all_ok"] is True
+    assert faktura.meta["kontrola_sum"]["mode"] == "roz_use_header_totals"
+    assert faktura.meta["kontrola_sum"]["pozycje_netto"] == 5400.0
+    assert faktura.meta["kontrola_sum"]["pozycje_vat"] == 1242.0
+    assert faktura.meta["kontrola_sum"]["naglowek_netto"] == 2700.0
+    assert faktura.meta["kontrola_sum"]["naglowek_vat"] == 621.0
+    assert faktura.meta["kontrola_sum"]["jpk_netto"] == 2700.0
+    assert faktura.meta["kontrola_sum"]["jpk_vat"] == 621.0
+    assert len(faktura.pozycje) == 1
+    assert faktura.pozycje[0].netto == 2700.0
+    assert faktura.pozycje[0].vat == 621.0
+    assert faktura.pozycje[0].stawka == 23.0
+
+
 def test_parser_accepts_fa3_purchase_fixture(tmp_path):
     xml_file = tmp_path / "fa3_purchase.xml"
     xml_file.write_text(make_fa3_xml(seller_nip="5270005984", buyer_nip="6791444505"), encoding="utf-8")

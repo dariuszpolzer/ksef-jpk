@@ -11,6 +11,7 @@ from pathlib import Path
 from ksef2jpk.adapter.jpk_adapter import dict_to_jpk_model
 from ksef2jpk.builder.jpk_builder import JPKBuilderPROPlus
 from ksef2jpk.classifier.jpk_flags import JPKFlagsClassifier
+from ksef2jpk.classifier.overrides import ClassificationOverrides
 from ksef2jpk.generator.jpk_generator import JPKGeneratorPRO
 from ksef2jpk.mapper.jpk_mapper import JPKMapperPRO
 from ksef2jpk.parser.ksef_parser import KSeFParser
@@ -62,6 +63,7 @@ def parse_args(argv=None):
     parser.add_argument("--input-dir", help="Katalog z fakturami XML")
     parser.add_argument("--batch-dir", help="Katalog batch z ksef-sync")
     parser.add_argument("--config", help="Ścieżka do config.json")
+    parser.add_argument("--overrides", help="Ścieżka do pliku YAML z ręcznymi override'ami GTU/procedur")
     parser.add_argument("--no-date-filter", action="store_true", help="Wyłącz filtr daty")
 
     return parser.parse_args(argv)
@@ -85,7 +87,22 @@ def build_runtime_config(args):
         config["batch_dir"] = args.batch_dir
         config["input_dir"] = None
 
+    if args.overrides:
+        config["overrides_path"] = os.path.abspath(args.overrides)
+
     return config_path, config
+
+
+def resolve_overrides_path(config_path: str, config: dict) -> str | None:
+    configured_path = config.get("overrides_path")
+    if configured_path:
+        return configured_path
+
+    default_path = Path(config_path).parent / "config" / "overrides.yaml"
+    if default_path.exists():
+        return str(default_path)
+
+    return None
 
 
 def resolve_input_source(config: dict):
@@ -237,19 +254,39 @@ def write_quality_csv(output_path, parsed_records, mapped_rows):
     for row in mapped_rows:
         rows_by_document.setdefault(row.dokument, []).append(row)
 
+    def rounded(value):
+        if value == "":
+            return ""
+        return round(float(value or 0), 2)
+
+    def join_sources(sources: dict[str, str], keys: list[str]) -> str:
+        return ",".join(f"{key}:{sources[key]}" for key in keys if sources.get(key))
+
     fieldnames = [
         "filename",
         "numer",
         "nr_ksef",
         "typ",
+        "rodzaj_faktury",
         "data_wystawienia",
         "data_sprzedazy",
         "kontrahent_nip",
         "kontrahent_nazwa",
         "netto",
         "vat",
+        "jpk_netto",
+        "jpk_vat",
+        "pozycje_netto",
+        "pozycje_vat",
+        "naglowek_netto",
+        "naglowek_vat",
+        "kontrola_sum_tryb",
         "gtu",
+        "gtu_source",
         "procedury",
+        "procedury_source",
+        "mpp_source",
+        "classification_notes",
         "is_korekta",
         "kontrola_sum_ok",
         "walidacja_ok",
@@ -270,6 +307,8 @@ def write_quality_csv(output_path, parsed_records, mapped_rows):
 
             kontrola_sum = meta.get("kontrola_sum", {})
             walidacja = meta.get("walidacja_wejscia", {})
+            flags_debug = meta.get("flags_debug", {})
+            procedure_sources = dict(flags_debug.get("procedure_sources", {}))
 
             if related_rows:
                 netto = sum(float(r.netto or 0) for r in related_rows)
@@ -281,6 +320,15 @@ def write_quality_csv(output_path, parsed_records, mapped_rows):
                 vat = meta.get("vat_razem", 0)
                 gtu = []
                 procedury = meta.get("procedury", [])
+
+            gtu_source = flags_debug.get("gtu_source", "")
+            if gtu and not gtu_source:
+                gtu_source = "pozycje_opis"
+
+            for proc in procedury:
+                procedure_sources.setdefault(proc, "parser")
+
+            mpp_source = procedure_sources.get("MPP", "") if "MPP" in procedury else ""
 
             if meta.get("typ") == "sprzedaz":
                 kontrahent_nip = meta.get("nip_nabywcy", "")
@@ -298,14 +346,26 @@ def write_quality_csv(output_path, parsed_records, mapped_rows):
                     "numer": meta.get("numer", ""),
                     "nr_ksef": faktura.nr_ksef or meta.get("nr_ksef", ""),
                     "typ": meta.get("typ", ""),
+                    "rodzaj_faktury": meta.get("rodzaj_faktury", ""),
                     "data_wystawienia": meta.get("data_wystawienia", ""),
                     "data_sprzedazy": meta.get("data_sprzedazy", ""),
                     "kontrahent_nip": kontrahent_nip,
                     "kontrahent_nazwa": kontrahent_nazwa,
-                    "netto": round(float(netto or 0), 2),
-                    "vat": round(float(vat or 0), 2),
+                    "netto": rounded(netto),
+                    "vat": rounded(vat),
+                    "jpk_netto": rounded(kontrola_sum.get("jpk_netto", netto)),
+                    "jpk_vat": rounded(kontrola_sum.get("jpk_vat", vat)),
+                    "pozycje_netto": rounded(kontrola_sum.get("pozycje_netto", "")),
+                    "pozycje_vat": rounded(kontrola_sum.get("pozycje_vat", "")),
+                    "naglowek_netto": rounded(kontrola_sum.get("naglowek_netto", "")),
+                    "naglowek_vat": rounded(kontrola_sum.get("naglowek_vat", "")),
+                    "kontrola_sum_tryb": kontrola_sum.get("mode", ""),
                     "gtu": ",".join(gtu),
+                    "gtu_source": gtu_source,
                     "procedury": ",".join(procedury),
+                    "procedury_source": join_sources(procedure_sources, procedury),
+                    "mpp_source": mpp_source,
+                    "classification_notes": " | ".join(flags_debug.get("notes", [])),
                     "is_korekta": bool(meta.get("is_korekta")),
                     "kontrola_sum_ok": kontrola_sum.get("all_ok", ""),
                     "walidacja_ok": walidacja.get("ok", ""),
@@ -340,14 +400,14 @@ def print_validation_report(report) -> None:
 
 
 def run_validate(args) -> int:
-    _, config = build_runtime_config(args)
+    config_path, config = build_runtime_config(args)
     report = validate_runtime_config(config)
     print_validation_report(report)
     return 0 if report.ok else 2
 
 
 def run_build(args) -> int:
-    _, config = build_runtime_config(args)
+    config_path, config = build_runtime_config(args)
     validation_report = validate_runtime_config(config)
     if not validation_report.ok:
         print_validation_report(validation_report)
@@ -395,6 +455,7 @@ def run_build(args) -> int:
 
     parser = KSeFParser(podmiot["nip"])
     classifier = JPKFlagsClassifier()
+    overrides = ClassificationOverrides(resolve_overrides_path(config_path, config))
     mapper = JPKMapperPRO()
 
     all_paths = sorted(glob.glob(os.path.join(input_dir, "*.xml")))
@@ -441,6 +502,7 @@ def run_build(args) -> int:
         try:
             faktura = parser.parse(path)
             faktura = classifier.apply_to_invoice(faktura)
+            faktura = overrides.apply(faktura)
 
             update_quality_stats(quality_stats, faktura)
 
