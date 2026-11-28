@@ -1,6 +1,7 @@
 import glob
 import json
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from ksef2jpk.utils.batch_loader import get_invoices_dir, resolve_batch_dir, validate_batch_manifest_contract
@@ -88,7 +89,51 @@ def validate_config(config: dict) -> ValidationReport:
     return report
 
 
-def validate_input_source(config: dict) -> ValidationReport:
+def validate_batch_period(
+    manifest: dict, year: int, month: int,
+    allow_incomplete: bool = False, warnings: list[str] | None = None,
+) -> list[str]:
+    """Reject a KSeF export made before its monthly query window closed."""
+    errors = []
+    period = manifest.get("period") or {}
+    batch = manifest.get("batch") or {}
+    expected_start = datetime(year, month, 1, tzinfo=timezone.utc)
+    expected_end = (expected_start.replace(day=28) + timedelta(days=4)).replace(day=1)
+
+    def parse_utc(value: object, field: str):
+        if not isinstance(value, str) or not value:
+            errors.append(f"Brak {field} w manifeście batcha KSeF.")
+            return None
+        try:
+            result = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            if result.tzinfo is None:
+                raise ValueError("brak strefy czasowej")
+            return result.astimezone(timezone.utc)
+        except ValueError:
+            errors.append(f"Nieprawidłowa data {field} w manifeście batcha KSeF: {value}")
+            return None
+
+    date_from = parse_utc(period.get("date_from"), "period.date_from")
+    date_to = parse_utc(period.get("date_to"), "period.date_to")
+    created_at = parse_utc(batch.get("created_at"), "batch.created_at")
+    if date_from and date_to and (date_from != expected_start or date_to != expected_end):
+        errors.append(f"Paczka KSeF obejmuje inny zakres niż JPK {year}-{month:02d}.")
+    if created_at and date_to and created_at < date_to:
+        message = (
+            f"Paczka KSeF została pobrana {created_at.isoformat()} przed końcem okresu "
+            f"{year}-{month:02d} ({date_to.isoformat()}). Pobierz nową paczkę po zakończeniu miesiąca."
+        )
+        if allow_incomplete and warnings is not None:
+            warnings.append("PODGLĄD: " + message)
+        else:
+            errors.append(message)
+    return errors
+
+
+def validate_input_source(
+    config: dict, year: int | None = None, month: int | None = None,
+    allow_incomplete: bool = False,
+) -> ValidationReport:
     report = ValidationReport()
 
     try:
@@ -105,6 +150,10 @@ def validate_input_source(config: dict) -> ValidationReport:
                 with manifest_path.open(encoding="utf-8") as f:
                     manifest = json.load(f)
                 report.warnings.extend(validate_batch_manifest_contract(manifest))
+                if year is not None and month is not None:
+                    report.errors.extend(validate_batch_period(
+                        manifest, year, month, allow_incomplete, report.warnings,
+                    ))
                 invoice_count = manifest.get("batch", {}).get("invoice_count")
                 if invoice_count is not None:
                     report.info.append(f"Faktur w manifeście: {invoice_count}")
@@ -133,7 +182,10 @@ def validate_input_source(config: dict) -> ValidationReport:
     return report
 
 
-def validate_runtime_config(config: dict) -> ValidationReport:
+def validate_runtime_config(
+    config: dict, year: int | None = None, month: int | None = None,
+    allow_incomplete: bool = False,
+) -> ValidationReport:
     report = ValidationReport()
 
     config_report = validate_config(config)
@@ -142,7 +194,7 @@ def validate_runtime_config(config: dict) -> ValidationReport:
     report.info.extend(config_report.info)
 
     if not config_report.errors:
-        input_report = validate_input_source(config)
+        input_report = validate_input_source(config, year, month, allow_incomplete)
         report.errors.extend(input_report.errors)
         report.warnings.extend(input_report.warnings)
         report.info.extend(input_report.info)

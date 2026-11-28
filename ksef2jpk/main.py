@@ -1,11 +1,14 @@
 import argparse
 import csv
 import glob
+import hashlib
 import json
 import os
+import re
 import sys
+import tempfile
 import traceback
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from ksef2jpk.adapter.jpk_adapter import dict_to_jpk_model
@@ -15,7 +18,7 @@ from ksef2jpk.classifier.overrides import ClassificationOverrides
 from ksef2jpk.generator.jpk_generator import JPKGeneratorPRO
 from ksef2jpk.mapper.jpk_mapper import JPKMapperPRO
 from ksef2jpk.parser.ksef_parser import KSeFParser
-from ksef2jpk.utils.batch_loader import get_invoices_dir
+from ksef2jpk.utils.batch_loader import get_invoices_dir, load_batch_manifest
 from ksef2jpk.utils.dedup import get_document_dedup_key
 from ksef2jpk.utils.jpk2html import JPK2HTML
 from ksef2jpk.utils.policz_xml_w_katalogu import policz_xml_w_katalogu
@@ -65,6 +68,15 @@ def parse_args(argv=None):
     parser.add_argument("--config", help="Ścieżka do config.json")
     parser.add_argument("--overrides", help="Ścieżka do pliku YAML z ręcznymi override'ami GTU/procedur")
     parser.add_argument("--no-date-filter", action="store_true", help="Wyłącz filtr daty")
+    parser.add_argument("--preview", action="store_true", help="Utwórz roboczy JPK z bieżącej, niepełnej paczki")
+    parser.add_argument("--preview-dir", help="Osobny katalog na roboczy JPK (wymagany z --preview)")
+    parser.add_argument("--carryover-batch-dir", help="Batch KSeF z poprzedniego miesiąca dla zaległych zakupów")
+    parser.add_argument(
+        "--carryover-id",
+        action="append",
+        default=[],
+        help="NrKSeF zakupu do odliczenia w bieżącym miesiącu; można powtórzyć",
+    )
 
     return parser.parse_args(argv)
 
@@ -187,6 +199,57 @@ def invoice_in_period(faktura, start_dt: datetime, end_dt: datetime) -> bool:
     if dt is None:
         return False
     return start_dt <= dt <= end_dt
+
+
+def prepare_carryover_paths(args, parser, year: int, month: int, current_paths: list[str]) -> list[str] | None:
+    """Resolve only explicitly selected previous-month purchases after confirmation."""
+    if not args.carryover_id and not args.carryover_batch_dir:
+        return []
+    if not args.carryover_id or not args.carryover_batch_dir:
+        raise ValueError("Przeniesienie wymaga --carryover-batch-dir i co najmniej jednego --carryover-id.")
+
+    previous_day = datetime(year, month, 1) - timedelta(days=1)
+    previous_start, previous_end = get_period_bounds(previous_day.year, previous_day.month)
+    batch_dir = Path(args.carryover_batch_dir)
+    manifest = load_batch_manifest(batch_dir)
+    expected_period = f"{previous_day.year}-{previous_day.month:02d}"
+    if manifest.get("period", {}).get("label") != expected_period:
+        raise ValueError(f"Batch przeniesionych zakupów musi dotyczyć okresu {expected_period}.")
+    source_dir = get_invoices_dir(batch_dir)
+    current_names = {Path(path).stem for path in current_paths}
+    selected_paths = []
+    selected_ids = list(dict.fromkeys(args.carryover_id))
+    descriptions = []
+
+    for nr_ksef in selected_ids:
+        if not re.fullmatch(r"\d{10}-\d{8}-[A-F0-9]{12}-[A-F0-9]{2}", nr_ksef):
+            raise ValueError(f"Nieprawidłowy numer KSeF: {nr_ksef}")
+        path = source_dir / f"{nr_ksef}.xml"
+        if not path.is_file() or not is_candidate_input_xml(str(path)):
+            raise ValueError(f"Nie znaleziono faktury w poprzednim batchu: {nr_ksef}")
+        if nr_ksef in current_names:
+            raise ValueError(f"Faktura jest już w bieżącej paczce: {nr_ksef}")
+        invoice = parser.parse(str(path))
+        invoice_date = parse_iso_date(get_filter_date_for_invoice(invoice))
+        if invoice.nr_ksef != nr_ksef or invoice.meta.get("typ") != "zakup":
+            raise ValueError(f"Przeniesienie dotyczy wyłącznie wskazanej faktury zakupowej: {nr_ksef}")
+        if invoice_date is None or not previous_start <= invoice_date <= previous_end:
+            raise ValueError(f"Faktura nie pochodzi z poprzedniego miesiąca: {nr_ksef}")
+        selected_paths.append(str(path))
+        descriptions.append(f"{invoice.meta.get('numer') or '(brak numeru faktury)'} | {nr_ksef}")
+
+    print("\nZakupy z poprzedniego miesiąca proponowane do JPK " f"{year}-{month:02d}:")
+    for description in descriptions:
+        print(f"  {description}")
+    print("Potwierdź prawo do odliczenia VAT i brak wcześniejszego odliczenia tych faktur.")
+    try:
+        consent = input("Wpisz TAK, aby włączyć je do JPK: ").strip()
+    except EOFError:
+        consent = ""
+    if consent != "TAK":
+        print("[ANULOWANO] Nie włączono przeniesionych zakupów.")
+        return None
+    return selected_paths
 
 
 def init_quality_stats() -> dict:
@@ -399,19 +462,133 @@ def print_validation_report(report) -> None:
         print("\n=== VALIDATION FAILED ===")
 
 
+def sha256_file(path: str | Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def write_jpk_manifest(
+    *, output_xml: str, html_file: str, quality_csv_path: Path,
+    year: int, month: int, input_dir: str, batch_dir: Path | None,
+    batch_manifest: dict | None, carryover_batch_dir: str | None,
+    parsed_records: list[dict], carryover_paths: list[str],
+    skipped_by_date: list, parse_errors: list, map_errors: list,
+    duplicate_files: list[str], row_count: int, reports_dir: Path,
+    preview: bool = False,
+) -> Path:
+    """Persist provenance separately from the tax authority's JPK XML schema."""
+    generated_at = datetime.now(timezone.utc)
+    xml_path = Path(output_xml).resolve()
+    manifest_path = xml_path.with_suffix(".manifest.json")
+
+    def batch_source(directory: Path, manifest: dict) -> dict:
+        manifest_file = directory / "manifest.json"
+        return {
+            "type": "ksef_batch",
+            "path": str(directory.resolve()),
+            "batch_id": manifest.get("batch", {}).get("batch_id"),
+            "downloaded_at": manifest.get("batch", {}).get("created_at"),
+            "period": manifest.get("period"),
+            "manifest_path": str(manifest_file.resolve()),
+            "manifest_sha256": sha256_file(manifest_file),
+            "invoice_count": manifest.get("batch", {}).get("invoice_count"),
+            "sales_export_count": manifest.get("batch", {}).get("exports", {}).get("sales", {}).get("invoice_count"),
+            "purchase_export_count": manifest.get("batch", {}).get("exports", {}).get("purchase", {}).get("invoice_count"),
+        }
+
+    source = batch_source(batch_dir, batch_manifest) if batch_dir and batch_manifest else {
+        "type": "input_dir", "path": str(Path(input_dir).resolve()),
+        "downloaded_at": None, "period_verified": False,
+    }
+    carryover_source = None
+    if carryover_paths and carryover_batch_dir:
+        previous_dir = Path(carryover_batch_dir)
+        carryover_source = batch_source(previous_dir, load_batch_manifest(previous_dir))
+
+    included = []
+    carryover_set = set(carryover_paths)
+    for record in parsed_records:
+        invoice = record["faktura"]
+        path = Path(record["path"])
+        included.append({
+            "file": str(path.resolve()),
+            "sha256": sha256_file(path),
+            "nr_ksef": invoice.nr_ksef,
+            "invoice_number": invoice.meta.get("numer"),
+            "type": invoice.meta.get("typ"),
+            "carryover": str(path) in carryover_set,
+        })
+
+    manifest = {
+        "schema_version": 1,
+        "mode": "preview" if preview else "final",
+        "do_not_file": preview,
+        "generated_at": generated_at.isoformat(),
+        "jpk_period": f"{year}-{month:02d}",
+        "jpk": {"path": str(xml_path), "sha256": sha256_file(xml_path), "xsd_validated": True},
+        "html": {"path": str(Path(html_file).resolve()), "sha256": sha256_file(html_file)},
+        "quality_report": {"path": str(quality_csv_path.resolve()), "sha256": sha256_file(quality_csv_path)},
+        "source": source,
+        "carryover_source": carryover_source,
+        "included_invoices": included,
+        "counts": {"invoices": len(included), "rows": row_count, "carryover_invoices": sum(item["carryover"] for item in included)},
+        "excluded": {
+            "date_filter": [{"file": name, "date": str(date), "type": kind} for name, date, kind in skipped_by_date],
+            "parse_errors": [{"file": name, "error": error} for name, error in parse_errors],
+            "map_errors": [{"invoice": name, "error": error} for name, error in map_errors],
+            "duplicates": duplicate_files,
+        },
+    }
+    payload = json.dumps(manifest, ensure_ascii=False, indent=2) + "\n"
+    reports_dir = reports_dir / "jpk_manifests"
+    reports_dir.mkdir(parents=True, exist_ok=True)
+    history_path = reports_dir / f"{xml_path.stem}_{generated_at:%Y%m%dT%H%M%S%fZ}.json"
+    history_path.write_text(payload, encoding="utf-8")
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=xml_path.parent, suffix=".tmp", delete=False) as temporary:
+        temporary.write(payload)
+        temporary_path = Path(temporary.name)
+    os.replace(temporary_path, manifest_path)
+    return manifest_path
+
+
 def run_validate(args) -> int:
     config_path, config = build_runtime_config(args)
-    report = validate_runtime_config(config)
+    now = datetime.now()
+    year = args.year or config.get("jpk_rok") or now.year
+    month = args.month or config.get("jpk_miesiac") or now.month
+    report = validate_runtime_config(config, year, month, allow_incomplete=args.preview)
     print_validation_report(report)
     return 0 if report.ok else 2
 
 
 def run_build(args) -> int:
     config_path, config = build_runtime_config(args)
-    validation_report = validate_runtime_config(config)
+    if args.preview != bool(args.preview_dir):
+        print("[ERROR] Podgląd wymaga jednocześnie --preview i --preview-dir.")
+        return 2
+    preview_root = Path(args.preview_dir).resolve() if args.preview else None
+    if preview_root:
+        config["xml_dir"] = str(preview_root / "XML")
+        config["html_dir"] = str(preview_root / "HTML")
+    now = datetime.now()
+    year = args.year or config.get("jpk_rok") or now.year
+    month = args.month or config.get("jpk_miesiac") or now.month
+    validation_report = validate_runtime_config(config, year, month, allow_incomplete=args.preview)
     if not validation_report.ok:
         print_validation_report(validation_report)
         return 2
+    if args.preview:
+        print("[PODGLĄD] Paczka może być niepełna. Ten JPK nie jest przeznaczony do wysłania.")
+        for warning in validation_report.warnings:
+            print(f"[WARN] {warning}")
+        preview_root.mkdir(parents=True, exist_ok=True)
+        (preview_root / "NIE_WYSYLAC.txt").write_text(
+            "PRÓBNY JPK. Pobierz nową paczkę po zakończeniu miesiąca i wygeneruj JPK ponownie.\n",
+            encoding="utf-8",
+        )
 
     xsd_path = config["xsd_path"]
     xml_dir = config["xml_dir"]
@@ -451,6 +628,8 @@ def run_build(args) -> int:
     output_pattern = config.get("output_file_pattern", "JPK_{podatnik}_{miesiac}_{rok}.xml")
     podatnik_safe = safe_filename(podmiot["nazwa"]).upper()
     output_filename = output_pattern.format(rok=jpk_rok, miesiac=f"{jpk_miesiac:02d}", podatnik=podatnik_safe)
+    if args.preview:
+        output_filename = "PROBNY_" + output_filename
     output_xml = os.path.join(xml_dir, output_filename)
 
     parser = KSeFParser(podmiot["nip"])
@@ -463,10 +642,22 @@ def run_build(args) -> int:
     skipped_non_input = [p for p in all_paths if not is_candidate_input_xml(p)]
     skipped_invoice_report = build_skipped_invoice_report(skipped_non_input)
 
+    try:
+        carryover_paths = prepare_carryover_paths(args, parser, jpk_rok, jpk_miesiac, paths)
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"[ERROR] {exc}")
+        return 2
+    if carryover_paths is None:
+        return 2
+    carryover_path_set = set(carryover_paths)
+    paths = sorted(paths + carryover_paths)
+
     if batch_manifest:
         manifest_count = batch_manifest.get("batch", {}).get("invoice_count")
-        if manifest_count is not None and manifest_count != len(paths):
-            print(f"[WARN] Różnica manifest/XML: " f"manifest={manifest_count}, XML={len(paths)}")
+        if manifest_count is not None and manifest_count != len(paths) - len(carryover_paths):
+            print(
+                f"[WARN] Różnica manifest/XML: " f"manifest={manifest_count}, XML={len(paths) - len(carryover_paths)}"
+            )
 
     if not paths:
         print(f"[ERROR] Nie znaleziono plików XML w katalogu: {input_dir}")
@@ -495,6 +686,7 @@ def run_build(args) -> int:
     parse_errors = []
     skipped_by_date = []
     detected_corrections = []
+    duplicate_files = []
     seen_documents = set()
     for path in paths:
         filename = os.path.basename(path)
@@ -530,7 +722,7 @@ def run_build(args) -> int:
                 )
 
             if enable_date_filter:
-                if not invoice_in_period(faktura, period_start, period_end):
+                if path not in carryover_path_set and not invoice_in_period(faktura, period_start, period_end):
                     skip_date = get_filter_date_for_invoice(faktura)
                     skipped_by_date.append((filename, skip_date, faktura.meta.get("typ")))
 
@@ -543,6 +735,7 @@ def run_build(args) -> int:
             if dedup_key in seen_documents:
                 print(f"[POMINIĘTO DUPLIKAT] {filename} | " f"klucz={dedup_key!r}")
                 quality_stats["duplicates_skipped"] += 1
+                duplicate_files.append(filename)
                 continue
 
             seen_documents.add(dedup_key)
@@ -551,6 +744,7 @@ def run_build(args) -> int:
             parsed_records.append(
                 {
                     "filename": filename,
+                    "path": path,
                     "faktura": faktura,
                 }
             )
@@ -616,11 +810,14 @@ def run_build(args) -> int:
 
     wiersze = []
     map_errors = []
+    mapped_records = []
 
     for i, faktura in enumerate(faktury, start=1):
         try:
             mapped_rows = mapper.map(faktura)
             wiersze.extend(mapped_rows)
+            if mapped_rows:
+                mapped_records.append(parsed_records[i - 1])
 
             for j, w in enumerate(mapped_rows, start=1):
                 print(
@@ -649,7 +846,9 @@ def run_build(args) -> int:
         for doc, err in map_errors:
             print(f"- {doc}: {err}")
 
-    quality_reports_dir = Path(os.getenv("KSEF_JPK_REPORTS_DIR", str(TAX_RUNTIME_DIR / "ksef-jpk" / "reports")))
+    quality_reports_dir = (preview_root / "reports") if preview_root else Path(
+        os.getenv("KSEF_JPK_REPORTS_DIR", str(TAX_RUNTIME_DIR / "ksef-jpk" / "reports"))
+    )
     quality_csv_path = quality_reports_dir / f"quality_report_{jpk_miesiac:02d}_{jpk_rok}.csv"
 
     write_quality_csv(
@@ -700,6 +899,7 @@ def run_build(args) -> int:
     print_section("5. ADAPTACJA I GENEROWANIE XML")
 
     try:
+        Path(output_xml).with_suffix(".manifest.json").unlink(missing_ok=True)
         jpk_model = dict_to_jpk_model(jpk_dict)
         generator = JPKGeneratorPRO()
         generator.generate(jpk_model, output_xml)
@@ -726,6 +926,21 @@ def run_build(args) -> int:
     # -----------------------------------------------------------------
     converter = JPK2HTML(output_xml, html_dir)
     html_file = converter.convert()
+
+    try:
+        jpk_manifest_path = write_jpk_manifest(
+            output_xml=output_xml, html_file=html_file, quality_csv_path=quality_csv_path,
+            year=jpk_rok, month=jpk_miesiac, input_dir=input_dir, batch_dir=batch_dir,
+            batch_manifest=batch_manifest, carryover_batch_dir=args.carryover_batch_dir,
+            parsed_records=mapped_records, carryover_paths=carryover_paths,
+            skipped_by_date=skipped_by_date, parse_errors=parse_errors, map_errors=map_errors,
+            duplicate_files=duplicate_files, row_count=len(wiersze), reports_dir=quality_reports_dir,
+            preview=args.preview,
+        )
+        print(f"[OK] Manifest JPK: {jpk_manifest_path}")
+    except (OSError, RuntimeError, ValueError) as error:
+        print(f"[ERROR] Nie zapisano manifestu JPK: {error}")
+        return 2
 
     # -----------------------------------------------------------------
     # 8. PODSUMOWANIE I RAPORT JAKOŚCI

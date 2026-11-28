@@ -162,6 +162,26 @@ Filtrowanie dokumentów do okresu JPK odbywa się według:
 
 Faktury spoza wybranego okresu mogą zostać automatycznie pominięte.
 
+### Pominięty zakup z poprzedniego miesiąca
+
+Przy budowaniu JPK_V7M można jawnie wskazać zakup z poprzedniego miesiąca do
+odliczenia w bieżącym. Program wymaga numeru KSeF każdej faktury oraz batcha KSeF
+za poprzedni miesiąc. Sprawdza, czy to faktura zakupowa z właściwego okresu,
+a przed włączeniem jej do JPK zawsze wymaga wpisania `TAK` w konsoli. Brak
+potwierdzenia przerywa budowanie. Daty i XML faktur pozostają bez zmian.
+
+```powershell
+uv run python -m ksef2jpk.main build --year 2026 --month 11 `
+  --batch-dir C:\sciezka\do\pelnego-batcha-listopadowego `
+  --carryover-batch-dir C:\sciezka\do\batcha-pazdziernikowego `
+  --carryover-id NR_KSEF_PIERWSZEJ_FAKTURY `
+  --carryover-id NR_KSEF_DRUGIEJ_FAKTURY
+```
+
+Wskazuj tylko faktury, z których VAT nie był wcześniej odliczony i dla których
+przysługuje prawo do odliczenia. Bieżący batch powinien obejmować cały miesiąc.
+Opcja przeniesienia nie zmienia zwykłego filtrowania pozostałych faktur.
+
 ---
 
 # Obsługa NrKSeF
@@ -390,6 +410,22 @@ uv run python -m ksef2jpk.main build --year 2026 --month 5 --batch-dir C:\Users\
 Jeśli w konfiguracji ustawione są oba źródła, `batch_dir` ma pierwszeństwo przed
 `input_dir`. Dla pracy ręcznej najprościej ustawić `input_dir`; dla workflow z
 `ksef-sync` używać `--batch-dir`.
+
+Po udanej walidacji XSD generator zapisuje obok pliku JPK XML plik
+`<nazwa-JPK>.manifest.json`. Zawiera on datę wygenerowania JPK, okres,
+identyfikator i datę pobrania paczki KSeF (`source.downloaded_at`), zakres
+paczki, ścieżkę oraz SHA-256 jej manifestu, SHA-256 JPK i listę ujętych faktur
+z ich SHA-256. Osobno zapisuje paczkę i faktury przeniesione z poprzedniego
+miesiąca. W katalogu raportów `jpk_manifests` pozostaje kopia z unikatową
+datą uruchomienia. Przy użyciu samego `input_dir` manifest wyraźnie wskazuje,
+że data pobrania i kompletność źródła nie są potwierdzone.
+
+Roboczy JPK przed końcem miesiąca można wygenerować wyłącznie w osobnym
+katalogu przez `build --preview --preview-dir <katalog>`. Generator dopuszcza
+wtedy wczesną paczkę z ostrzeżeniem, ale nadal odrzuca paczkę z błędnym
+okresem. Plik ma prefiks `PROBNY_`, manifest zawiera `mode: preview` i
+`do_not_file: true`, a katalog plik `NIE_WYSYLAC.txt`. Zwykły `build`
+nadal blokuje paczkę pobraną przed końcem miesiąca.
 
 Przykładowy wynik:
 

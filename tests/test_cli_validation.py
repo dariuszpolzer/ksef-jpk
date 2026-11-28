@@ -1,4 +1,5 @@
 import json
+import hashlib
 import shutil
 import subprocess
 import sys
@@ -157,4 +158,11 @@ def test_cli_build_generates_jpk_for_valid_input_source(tmp_path):
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert "JPK jest poprawny zgodnie z XSD MF" in result.stdout
-    assert list((tmp_path / "xml").glob("*.xml"))
+    xml_path = list((tmp_path / "xml").glob("*.xml"))[0]
+    manifest_path = xml_path.with_suffix(".manifest.json")
+    provenance = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert provenance["jpk_period"] == "2026-04"
+    assert provenance["jpk"]["sha256"] == hashlib.sha256(xml_path.read_bytes()).hexdigest()
+    assert provenance["source"]["type"] == "input_dir"
+    assert provenance["source"]["downloaded_at"] is None
+    assert provenance["counts"]["invoices"] == 1
